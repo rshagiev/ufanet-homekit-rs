@@ -1,0 +1,26 @@
+[package]
+name = "ufanet-fcm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+hkdf = "0.12"
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "pkcs8", "std"] }
+prost = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["parsing"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+
+[profile.release]
+lto = "thin"
+strip = true

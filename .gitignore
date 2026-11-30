@@ -1,0 +1,14 @@
+target/
+.DS_Store
+__pycache__/
+*.pem
+*.key
+*.db
+*.db-*
+state/
+private/
+.env
+*.local.json
+session.json
+persist/
+snapshot.jpg

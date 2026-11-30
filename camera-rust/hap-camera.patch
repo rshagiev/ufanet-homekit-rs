@@ -1,0 +1,149 @@
+diff -ru a/src/server/ip.rs b/src/server/ip.rs
+--- a/src/server/ip.rs	2026-11-30 19:41:05
++++ b/src/server/ip.rs	2026-11-30 19:55:19
+@@ -1,4 +1,5 @@
+ use async_trait::async_trait;
++pub use crate::transport::http::server::ResourceHandler;
+ use futures::{
+     future::{BoxFuture, FutureExt},
+     lock::Mutex,
+@@ -30,6 +31,16 @@
+ }
+ 
+ impl IpServer {
++    /// Send an event to subscribers, including stateless events with repeated values.
++    pub async fn notify_characteristic(&self, aid: u64, iid: u64, value: serde_json::Value) {
++        self.http_server.notify_characteristic(aid, iid, value).await;
++    }
++
++    /// Set the authenticated photo handler before starting the server.
++    pub fn set_resource_handler(&mut self, handler: ResourceHandler) {
++        self.http_server.set_resource_handler(handler);
++    }
++
+     /// Creates a new [`IpServer`](IpServer).
+     ///
+     /// # Examples
+diff -ru a/src/transport/http/server.rs b/src/transport/http/server.rs
+--- a/src/transport/http/server.rs	2026-11-30 19:41:05
++++ b/src/transport/http/server.rs	2026-11-30 19:55:19
+@@ -3,7 +3,7 @@
+     future::{self, BoxFuture, Future, FutureExt, TryFutureExt},
+     lock::Mutex,
+ };
+-use hyper::{server::conn::Http, service::Service, Body, Method, Request, Response, StatusCode};
++use hyper::{body::HttpBody, server::conn::Http, service::Service, Body, Method, Request, Response, StatusCode};
+ use log::{debug, error, info};
+ use std::{
+     net::SocketAddr,
+@@ -49,7 +49,32 @@
+     pub identify: Arc<Mutex<Box<dyn HandlerExt + Send + Sync>>>,
+ }
+ 
++const MAX_RESOURCE_REQUEST: usize = 4096;
++
++pub type ResourceHandler = Arc<dyn Fn(Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>>> + Send + Sync>;
++
++async fn camera_resource(mut body: Body, handler: ResourceHandler) -> Result<Response<Body>> {
++    let mut request = Vec::new();
++    while let Some(part) = body.data().await {
++        let part = match part {
++            Ok(part) => part,
++            Err(_) => return status_response(StatusCode::BAD_REQUEST),
++        };
++        if part.len() > MAX_RESOURCE_REQUEST - request.len() {
++            return status_response(StatusCode::PAYLOAD_TOO_LARGE);
++        }
++        request.extend_from_slice(&part);
++    }
++    match handler(request).await {
++        Ok(jpeg) => Ok(Response::builder()
++            .header(hyper::header::CONTENT_TYPE, "image/jpeg")
++            .body(Body::from(jpeg))?),
++        Err(_) => status_response(StatusCode::SERVICE_UNAVAILABLE),
++    }
++}
++
+ struct Api {
++    resource_handler: Option<ResourceHandler>,
+     controller_id: pointer::ControllerId,
+     event_subscriptions: pointer::EventSubscriptions,
+     config: pointer::Config,
+@@ -68,8 +93,10 @@
+         accessory_database: pointer::AccessoryDatabase,
+         event_emitter: pointer::EventEmitter,
+         session_sender: oneshot::Sender<Session>,
++        resource_handler: Option<ResourceHandler>,
+     ) -> Self {
+         Api {
++            resource_handler,
+             controller_id,
+             event_subscriptions,
+             config,
+@@ -103,7 +130,14 @@
+         let method = parts.method;
+         let uri = parts.uri;
+ 
+-        let protected = matches!(uri.path(), "/accessories" | "/characteristics" | "/pairings");
++        let resource_handler = if method == Method::POST && uri.path() == "/resource" {
++            self.resource_handler.clone()
++        } else {
++            None
++        };
++        let protected = resource_handler.is_some() || matches!(
++            uri.path(), "/accessories" | "/characteristics" | "/pairings"
++        );
+         let mut handler: Option<Arc<Mutex<Box<dyn HandlerExt + Send + Sync>>>> = match (method, uri.path()) {
+             (Method::POST, "/pair-setup") => None,
+             (Method::POST, "/pair-verify") => Some(self.handlers.pair_verify.clone()),
+@@ -126,6 +160,9 @@
+             if protected && controller_id.read().map_or(true, |id| id.is_none()) {
+                 return status_response(StatusCode::UNAUTHORIZED);
+             }
++            if let Some(resource_handler) = resource_handler {
++                return camera_resource(body, resource_handler).await;
++            }
+             match handler.take() {
+                 Some(handler) =>
+                     handler
+@@ -153,6 +190,7 @@
+ 
+ #[derive(Clone)]
+ pub struct Server {
++    resource_handler: Option<ResourceHandler>,
+     config: pointer::Config,
+     storage: pointer::Storage,
+     accessory_database: pointer::AccessoryDatabase,
+@@ -169,6 +207,7 @@
+         mdns_responder: pointer::MdnsResponder,
+     ) -> Self {
+         Server {
++            resource_handler: None,
+             config,
+             storage,
+             accessory_database,
+@@ -177,7 +216,16 @@
+         }
+     }
+ 
++    pub async fn notify_characteristic(&self, aid: u64, iid: u64, value: serde_json::Value) {
++        self.event_emitter.lock().await.emit(&Event::CharacteristicValueChanged { aid, iid, value }).await;
++    }
++
++    pub fn set_resource_handler(&mut self, handler: ResourceHandler) {
++        self.resource_handler = Some(handler);
++    }
++
+     pub fn run_handle(&self) -> BoxFuture<Result<()>> {
++        let resource_handler = self.resource_handler.clone();
+         let config = self.config.clone();
+         let storage = self.storage.clone();
+         let accessory_database = self.accessory_database.clone();
+@@ -219,6 +267,7 @@
+                     accessory_database.clone(),
+                     event_emitter.clone(),
+                     session_sender,
++                    resource_handler.clone(),
+                 );
+ 
+                 event_emitter.lock().await.add_listener(Box::new(move |event| {

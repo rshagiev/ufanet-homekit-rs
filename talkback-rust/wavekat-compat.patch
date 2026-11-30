@@ -1,0 +1,125 @@
+diff -ru a/src/callee.rs b/src/callee.rs
+--- a/src/callee.rs	2006-07-24 07:21:28
++++ b/src/callee.rs	2026-11-30 19:27:03
+@@ -103,6 +103,12 @@
+         self.cancelled.clone()
+     }
+ 
++    /// Source of the received INVITE.
++    pub fn source(&self) -> SocketAddr { self.peer }
++
++    /// User addressed by the INVITE Request-URI.
++    pub fn recipient(&self) -> Option<&str> { self.request.uri.auth.as_ref().map(|auth| auth.user.as_str()) }
++
+     /// The caller's `From` header value (e.g. `"Bob <sip:bob@example.com>;tag=…"`),
+     /// for displaying who is calling. `None` if the INVITE lacked a parseable
+     /// `From` (malformed; shouldn't happen in practice).
+@@ -150,7 +156,7 @@
+         };
+         let dtmf = select_dtmf(&self.remote_media, codec);
+ 
+-        let rtp_socket = UdpSocket::bind("0.0.0.0:0").await?;
++        let rtp_socket = UdpSocket::bind(SocketAddr::new(self.endpoint.local_ip(), 0)).await?;
+         let local_rtp_addr = rtp_socket.local_addr()?;
+         let local_ip = self.endpoint.local_ip();
+         info!(%local_ip, rtp_port = local_rtp_addr.port(), ?codec, "bound RTP socket for inbound call");
+diff -ru a/src/endpoint.rs b/src/endpoint.rs
+--- a/src/endpoint.rs	2006-07-24 07:21:28
++++ b/src/endpoint.rs	2026-11-30 19:27:03
+@@ -96,6 +96,13 @@
+         product: Option<&str>,
+         cancel: CancellationToken,
+     ) -> Result<Arc<Self>, BoxError> {
++        Self::new_bound(account, product, None, cancel).await
++    }
++
++    /// Bind the signaling socket to a caller-selected local address.
++    pub async fn new_bound(
++        account: &SipAccount, product: Option<&str>, bind: Option<IpAddr>, cancel: CancellationToken,
++    ) -> Result<Arc<Self>, BoxError> {
+         // Resolution comes first, and must: a stream transport has no local
+         // address until it has connected, and it cannot connect without
+         // knowing the next hop. The datagram path does not care about the
+@@ -105,9 +112,8 @@
+             .ok_or("could not resolve SIP server address")?;
+         info!(%server, "resolved SIP server");
+ 
+-        // Selects the outbound interface on the datagram path; ignored on the
+-        // stream path, where connecting assigns the source address.
+-        let local_ip = detect_local_ip(account)?;
++        // Select the outbound address for signaling and the local SDP media address.
++        let local_ip = match bind { Some(ip) => ip, None => detect_local_ip(account)? };
+         let bind_addr = SocketAddr::new(local_ip, 0);
+         info!("Binding SIP transport to {bind_addr}");
+ 
+diff -ru a/src/stack/stream.rs b/src/stack/stream.rs
+--- a/src/stack/stream.rs	2006-07-24 07:21:28
++++ b/src/stack/stream.rs	2026-11-30 19:27:03
+@@ -25,7 +25,7 @@
+ use rsip::SipMessage;
+ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+ use tokio::io::{ReadHalf, WriteHalf};
+-use tokio::net::TcpStream;
++use tokio::net::{TcpSocket, TcpStream};
+ use tokio::sync::{mpsc, Mutex};
+ use tokio::task::JoinHandle;
+ use tokio_util::sync::CancellationToken;
+@@ -144,11 +144,30 @@
+     ///
+     /// For TLS the TCP connection is established first and then upgraded, so a
+     /// refused port and a refused certificate stay distinguishable.
++    #[cfg(test)]
+     pub(crate) async fn connect(
+         peer: SocketAddr,
+         setup: &super::transport::TransportSetup,
+     ) -> io::Result<Self> {
+-        let sock = TcpStream::connect(peer).await?;
++        Self::connect_from(None, peer, setup).await
++    }
++
++    pub(crate) async fn connect_from(
++        local: Option<SocketAddr>,
++        peer: SocketAddr,
++        setup: &super::transport::TransportSetup,
++    ) -> io::Result<Self> {
++        let sock = if let Some(address) = local {
++            let socket = if address.is_ipv4() {
++                TcpSocket::new_v4()?
++            } else {
++                TcpSocket::new_v6()?
++            };
++            socket.bind(address)?;
++            socket.connect(peer).await?
++        } else {
++            TcpStream::connect(peer).await?
++        };
+         // SIP is request/response over small messages; Nagle's algorithm would
+         // hold a request back waiting for more bytes that are not coming.
+         sock.set_nodelay(true)?;
+diff -ru a/src/stack/transport.rs b/src/stack/transport.rs
+--- a/src/stack/transport.rs	2006-07-24 07:21:28
++++ b/src/stack/transport.rs	2026-11-30 19:27:03
+@@ -151,9 +151,7 @@
+ impl BoundTransport {
+     /// Bind (UDP) or connect (stream) for `transport`.
+     ///
+-    /// `local` selects the outbound interface on the datagram path and is
+-    /// ignored on the stream path, where connecting assigns the source
+-    /// address. `peer` is the resolved next hop.
++    /// `local` selects the source address. `peer` is the resolved next hop.
+     pub(crate) async fn bind(
+         local: SocketAddr,
+         peer: SocketAddr,
+@@ -171,10 +169,10 @@
+                 "TLS transport requires the `tls` feature",
+             )),
+             #[cfg(not(feature = "tls"))]
+-            Transport::Tcp => Ok(Self::Stream(StreamTransport::connect(peer, setup).await?)),
++            Transport::Tcp => Ok(Self::Stream(StreamTransport::connect_from(Some(local), peer, setup).await?)),
+             #[cfg(feature = "tls")]
+             Transport::Tcp | Transport::Tls => {
+-                Ok(Self::Stream(StreamTransport::connect(peer, setup).await?))
++                Ok(Self::Stream(StreamTransport::connect_from(Some(local), peer, setup).await?))
+             }
+         }
+     }

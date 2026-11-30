@@ -1,0 +1,26 @@
+[package]
+name = "ufanet-locks"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+ed25519-dalek = "1"
+hap = "=0.1.0-pre.15"
+futures = "0.3"
+hex = "0.4"
+mdns-sd = { version = "0.21.6", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "time", "signal", "sync", "process"] }
+uuid = { version = "0.8", features = ["v4"] }
+
+[profile.release]
+lto = "thin"
+strip = true

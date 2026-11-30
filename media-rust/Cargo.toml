@@ -1,0 +1,23 @@
+[package]
+name = "ufanet-media"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+form_urlencoded = "1"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tiny_http = "0.12"
+time = { version = "0.3", features = ["parsing"] }
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,317 @@
+--- hap-baseline/Cargo.toml	1970-01-01 05:00:01
++++ upstream/Cargo.toml	2026-11-30 16:01:26
+@@ -67,8 +67,8 @@
+ [dependencies.futures]
+ version = "0.3"
+ 
+-[dependencies.get_if_addrs]
+-version = "0.5"
++[dependencies.if-addrs]
++version = "0.6"
+ 
+ [dependencies.hkdf]
+ version = "0.11"
+diff -ru hap-baseline/src/accessory/defined/lock.rs upstream/src/accessory/defined/lock.rs
+--- hap-baseline/src/accessory/defined/lock.rs	1973-11-30 02:33:09
++++ upstream/src/accessory/defined/lock.rs	2026-11-30 16:02:53
+@@ -75,14 +75,13 @@
+     }
+ 
+     fn get_services(&self) -> Vec<&dyn HapService> {
+-        vec![&self.accessory_information, &self.lock_mechanism, &self.lock_management]
++        vec![&self.accessory_information, &self.lock_mechanism]
+     }
+ 
+     fn get_mut_services(&mut self) -> Vec<&mut dyn HapService> {
+         vec![
+             &mut self.accessory_information,
+             &mut self.lock_mechanism,
+-            &mut self.lock_management,
+         ]
+     }
+ }
+diff -ru hap-baseline/src/config.rs upstream/src/config.rs
+--- hap-baseline/src/config.rs	1973-11-30 02:33:09
++++ upstream/src/config.rs	2026-11-30 17:08:22
+@@ -67,6 +67,9 @@
+     pub feature_flag: BonjourFeatureFlag, // Bonjour: ff
+     /// Optional maximum number of paired controllers.
+     pub max_peers: Option<usize>,
++    /// Disable HAP-managed discovery when the caller publishes its own LAN service.
++    #[serde(default)]
++    pub external_mdns: bool,
+ }
+ 
+ impl Config {
+@@ -78,7 +81,7 @@
+         [
+             format!("c#={}", self.configuration_number),
+             format!("ff={}", self.feature_flag as u8),
+-            format!("id={}", self.device_id.to_hex_string()),
++            format!("id={}", self.device_id.to_hex_string().to_ascii_uppercase()),
+             format!("md={}", self.name),
+             format!("pv={}", self.protocol_version),
+             format!("s#={}", self.state_number),
+@@ -105,6 +108,7 @@
+             status_flag: BonjourStatusFlag::NotPaired,
+             feature_flag: BonjourFeatureFlag::Zero,
+             max_peers: None,
++            external_mdns: false,
+         }
+     }
+ }
+@@ -124,7 +128,7 @@
+ 
+ /// Returns the IP of the system's first non-loopback network interface or defaults to `127.0.0.1`.
+ fn get_local_ip() -> IpAddr {
+-    for iface in get_if_addrs::get_if_addrs().unwrap() {
++    for iface in if_addrs::get_if_addrs().unwrap() {
+         if !iface.is_loopback() {
+             return iface.ip();
+         }
+diff -ru hap-baseline/src/tlv.rs upstream/src/tlv.rs
+--- hap-baseline/src/tlv.rs	1973-11-30 02:33:09
++++ upstream/src/tlv.rs	2026-11-30 17:08:22
+@@ -49,8 +49,13 @@
+     let mut p = 0;
+     let mut pt = 0;
+     while p < tlv.len() {
+-        let t = tlv[p];
+-        let l = tlv[p + 1];
++        let Some(header) = tlv.get(p..p + 2) else {
++            return HashMap::new();
++        };
++        let (t, l) = (header[0], header[1]);
++        if tlv.get(p + 2..p + 2 + usize::from(l)).is_none() {
++            return HashMap::new();
++        }
+         if l < 255 {
+             if t != pt && !buf.is_empty() {
+                 hm.insert(t, buf.clone());
+diff -ru hap-baseline/src/transport/http/handler/pair_setup.rs upstream/src/transport/http/handler/pair_setup.rs
+--- hap-baseline/src/transport/http/handler/pair_setup.rs	1973-11-30 02:33:09
++++ upstream/src/transport/http/handler/pair_setup.rs	2026-11-30 17:01:17
+@@ -321,7 +321,7 @@
+                 )?;
+ 
+                 let config = config.lock().await;
+-                let device_id = config.device_id.to_hex_string();
++                let device_id = config.device_id.to_hex_string().to_ascii_uppercase();
+ 
+                 let mut accessory_info: Vec<u8> = Vec::new();
+                 accessory_info.extend(&accessory_x);
+diff -ru hap-baseline/src/transport/http/handler/pair_verify.rs upstream/src/transport/http/handler/pair_verify.rs
+--- hap-baseline/src/transport/http/handler/pair_verify.rs	1973-11-30 02:33:09
++++ upstream/src/transport/http/handler/pair_verify.rs	2026-11-30 17:08:22
+@@ -67,8 +67,8 @@
+             debug!("received body: {:?}", aggregated_body.chunk());
+ 
+             let mut decoded = tlv::decode(aggregated_body.chunk());
+-            match decoded.get(&(Type::State as u8)) {
+-                Some(method) => match method[0] {
++            match decoded.get(&(Type::State as u8)).and_then(|state| state.first()).copied() {
++                Some(method) => match method {
+                     x if x == StepNumber::StartReq as u8 => {
+                         let a_pub = decoded
+                             .remove(&(Type::PublicKey as u8))
+@@ -126,9 +126,7 @@
+ ) -> Result<tlv::Container, tlv::Error> {
+     info!("pair verify M1: received verify start request");
+ 
+-    let mut a_pub = [0; 32];
+-    let bytes = &a_pub_bytes[..a_pub.len()]; // panics if not enough data
+-    a_pub.copy_from_slice(bytes);
++    let a_pub: [u8; 32] = a_pub_bytes.try_into().map_err(|_| tlv::Error::Authentication)?;
+     let a_pub = PublicKey::from(a_pub);
+ 
+     let mut csprng = OsRng {};
+@@ -137,7 +135,7 @@
+     let shared_secret = b.diffie_hellman(&a_pub);
+ 
+     let config = config.lock().await;
+-    let device_id = config.device_id.to_hex_string();
++    let device_id = config.device_id.to_hex_string().to_ascii_uppercase();
+ 
+     let mut accessory_info: Vec<u8> = Vec::new();
+     accessory_info.extend(b_pub.as_bytes());
+@@ -195,6 +193,9 @@
+     match handler.session {
+         None => Err(tlv::Error::Unknown),
+         Some(ref mut session) => {
++            if data.len() < 16 {
++                return Err(tlv::Error::Authentication);
++            }
+             let encrypted_data = Vec::from(&data[..data.len() - 16]);
+             let auth_tag = Vec::from(&data[data.len() - 16..]);
+ 
+diff -ru hap-baseline/src/transport/http/mod.rs upstream/src/transport/http/mod.rs
+--- hap-baseline/src/transport/http/mod.rs	1973-11-30 02:33:09
++++ upstream/src/transport/http/mod.rs	2026-11-30 16:06:44
+@@ -126,7 +126,7 @@
+         characteristics: event_objects,
+     })?;
+     let response = format!(
+-        "EVENT/1.0 200 OK\nContent-Type: {}\nContent-Length: {}\n\n{}",
++        "EVENT/1.0 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+         ContentType::HapJson.to_string(),
+         body.len(),
+         body,
+diff -ru hap-baseline/src/transport/http/server.rs upstream/src/transport/http/server.rs
+--- hap-baseline/src/transport/http/server.rs	1973-11-30 02:33:09
++++ upstream/src/transport/http/server.rs	2026-11-30 17:08:22
+@@ -103,8 +103,9 @@
+         let method = parts.method;
+         let uri = parts.uri;
+ 
++        let protected = matches!(uri.path(), "/accessories" | "/characteristics" | "/pairings");
+         let mut handler: Option<Arc<Mutex<Box<dyn HandlerExt + Send + Sync>>>> = match (method, uri.path()) {
+-            (Method::POST, "/pair-setup") => Some(self.handlers.pair_setup.clone()),
++            (Method::POST, "/pair-setup") => None,
+             (Method::POST, "/pair-verify") => Some(self.handlers.pair_verify.clone()),
+             (Method::GET, "/accessories") => Some(self.handlers.accessories.clone()),
+             (Method::GET, "/characteristics") => Some(self.handlers.get_characteristics.clone()),
+@@ -122,6 +123,9 @@
+         let event_emitter = self.event_emitter.clone();
+ 
+         let fut = async move {
++            if protected && controller_id.read().map_or(true, |id| id.is_none()) {
++                return status_response(StatusCode::UNAUTHORIZED);
++            }
+             match handler.take() {
+                 Some(handler) =>
+                     handler
+@@ -204,7 +208,7 @@
+                     outgoing_waker,
+                 ) = EncryptedStream::new(stream);
+                 let stream_wrapper =
+-                    StreamWrapper::new(stream_incoming, stream_outgoing.clone(), incoming_waker, outgoing_waker);
++                    StreamWrapper::new(stream_incoming, stream_outgoing.clone(), incoming_waker, outgoing_waker.clone());
+                 let event_subscriptions = Arc::new(Mutex::new(vec![]));
+ 
+                 let api = Api::new(
+@@ -220,6 +224,7 @@
+                 event_emitter.lock().await.add_listener(Box::new(move |event| {
+                     let event_subscriptions_ = event_subscriptions.clone();
+                     let stream_outgoing_ = stream_outgoing.clone();
++                    let outgoing_waker_ = outgoing_waker.clone();
+                     async move {
+                         match *event {
+                             Event::CharacteristicValueChanged { aid, iid, ref value } => {
+@@ -235,6 +240,8 @@
+                                             event_response(vec![event]).expect("couldn't create event response");
+                                         if stream_outgoing_.unbounded_send(event_res).is_err() {
+                                             dropped_subscriptions.push(i);
++                                        } else if let Some(waker) = outgoing_waker_.lock().unwrap().take() {
++                                            waker.wake();
+                                         }
+                                     }
+                                 }
+diff -ru hap-baseline/src/transport/mdns.rs upstream/src/transport/mdns.rs
+--- hap-baseline/src/transport/mdns.rs	1973-11-30 02:33:09
++++ upstream/src/transport/mdns.rs	2026-11-30 17:08:22
+@@ -6,7 +6,7 @@
+ /// An mDNS Responder. Used to announce the Accessory's name and HAP TXT records to potential controllers.
+ pub struct MdnsResponder {
+     config: pointer::Config,
+-    responder: Responder,
++    responder: Option<Responder>,
+     service: Option<Service>,
+     task: Option<Box<dyn futures::Future<Output = ()> + Unpin + std::marker::Send>>,
+ }
+@@ -14,11 +14,17 @@
+ impl MdnsResponder {
+     /// Creates a new mDNS Responder.
+     pub async fn new(config: pointer::Config) -> Self {
++        if {
++            let config = config.lock().await;
++            config.external_mdns || config.host.is_loopback()
++        } {
++            return Self { config, responder: None, service: None, task: None };
++        }
+         let (responder, task) = libmdns::Responder::with_default_handle().expect("creating mDNS responder");
+ 
+         MdnsResponder {
+             config,
+-            responder,
++            responder: Some(responder),
+             service: None,
+             task: Some(task),
+         }
+@@ -32,13 +38,14 @@
+ 
+         let c = self.config.lock().await;
+ 
++        let Some(responder) = &self.responder else { return; };
+         let name = c.name.clone();
+         let port = c.port;
+         let tr = c.txt_records();
+ 
+         drop(c);
+ 
+-        self.service = Some(self.responder.register("_hap._tcp".into(), name, port, &[
++        self.service = Some(responder.register("_hap._tcp".into(), name, port, &[
+             &tr[0], &tr[1], &tr[2], &tr[3], &tr[4], &tr[5], &tr[6], &tr[7],
+         ]));
+ 
+@@ -47,12 +54,15 @@
+ 
+     /// Returns the mDNS task to throw on a scheduler.
+     pub fn run_handle(&mut self) -> Box<dyn futures::Future<Output = ()> + Unpin + std::marker::Send> {
++        if self.responder.is_none() {
++            return Box::new(futures::future::pending());
++        }
+         match self.task.take() {
+             Some(task) => task,
+             // if the task handle is gone, recreate the whole responder
+             None => {
+                 let (responder, task) = libmdns::Responder::with_default_handle().expect("creating mDNS responder");
+-                self.responder = responder;
++                self.responder = Some(responder);
+ 
+                 task
+             },
+--- a/src/characteristic/mod.rs
++++ b/src/characteristic/mod.rs
+@@ -217,7 +217,7 @@
+             val = on_read_async().await.map_err(|e| Error::ValueOnRead(e))?;
+         }
+         if let Some(v) = val {
+-            self.set_value(v).await?;
++            self.store_value(v).await?;
+         }
+ 
+         Ok(self.value.clone())
+@@ -247,7 +247,12 @@
+                 .map_err(|e| Error::ValueOnUpdate(e))?;
+         }
+ 
+-        if self.event_notifications == Some(true) {
++        self.store_value(val).await
++    }
++
++    /// Updates the stored value and events without invoking controller write handlers.
++    pub async fn store_value(&mut self, val: T) -> Result<()> {
++        if self.event_notifications == Some(true) && json!(&self.value) != json!(&val) {
+             if let Some(ref event_emitter) = self.event_emitter {
+                 event_emitter
+                     .lock()
+@@ -512,6 +517,8 @@
+     async fn get_value(&mut self) -> Result<serde_json::Value>;
+     /// Sets the value of the characteristic.
+     async fn set_value(&mut self, value: serde_json::Value) -> Result<()>;
++    /// Updates a value observed by the accessory without invoking a controller write.
++    async fn store_value(&mut self, _value: serde_json::Value) -> Result<()> { Err(Error::InvalidValue(self.get_format())) }
+     /// Returns the [`Unit`](Unit) of the characteristic.
+     fn get_unit(&self) -> Option<Unit>;
+     /// Sets the [`Unit`](Unit) of the characteristic.
+@@ -705,6 +712,10 @@
+         Characteristic::set_value(self, v).await
+     }
+ 
++    async fn store_value(&mut self, value: serde_json::Value) -> Result<()> {
++        Characteristic::store_value(self, serde_json::from_value(value)?).await
++    }
++
+     fn get_unit(&self) -> Option<Unit> { Characteristic::get_unit(self) }
+ 
+     fn set_unit(&mut self, unit: Option<Unit>) { Characteristic::set_unit(self, unit) }
