@@ -1,4 +1,4 @@
-# Ufanet HomeKit Bridge for Rust
+# Ufanet HomeKit Bridge in Rust
 
 Read the cameras and intercoms on your own Ufanet Smart Home account. The Rust services relay JPEG snapshots and HLS video, publish existing Apple Home camera and lock accessories, and handle doorbell events. Optional FCM and SIP services carry microphone audio back to a supported entrance panel.
 
