@@ -1,25 +1,128 @@
 use crate::provider::{Provider, identifier, path_segment};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::thread;
 use std::time::Duration;
+use std::{sync::Mutex, thread};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_AGE: time::Duration = time::Duration::seconds(30);
 const MAX_FUTURE: time::Duration = time::Duration::seconds(5);
+// SIP push and call history have no shared call ID.
+const MATCH_WINDOW: time::Duration = time::Duration::seconds(2);
 
-struct Calls {
-    started: OffsetDateTime,
-    seen: HashMap<String, OffsetDateTime>,
-    cameras: HashMap<String, String>,
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Push,
+    History(&'a str),
 }
 
-impl Calls {
-    fn fresh(&mut self, rows: &[Value], now: OffsetDateTime) -> Vec<&str> {
-        self.seen
-            .retain(|_, delivered| now - *delivered <= MAX_AGE * 2);
-        let mut events = Vec::new();
+struct Event {
+    reference: String,
+    called: OffsetDateTime,
+    push: Option<OffsetDateTime>,
+    history: Option<String>,
+}
+
+pub struct Doorbell {
+    started: OffsetDateTime,
+    events: Mutex<Vec<Event>>,
+    cameras: HashMap<String, String>,
+    agent: ureq::Agent,
+    port: u16,
+}
+
+impl Doorbell {
+    pub fn new(port: u16, cameras: HashMap<String, String>, started: OffsetDateTime) -> Self {
+        Self {
+            started,
+            events: Mutex::new(Vec::new()),
+            cameras,
+            agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(2)))
+                .build()
+                .new_agent(),
+            port,
+        }
+    }
+
+    fn deliver(
+        &self,
+        reference: &str,
+        called: OffsetDateTime,
+        now: OffsetDateTime,
+        source: Source<'_>,
+    ) -> bool {
+        if called < self.started || now - called < -MAX_FUTURE || now - called > MAX_AGE {
+            return false;
+        }
+        // Hold the lock through acknowledgement so concurrent sources cannot both ring.
+        let mut events = self.events.lock().expect("doorbell events poisoned");
+        events.retain(|event| now - event.called <= MAX_AGE * 2);
+        if events.iter().any(|event| {
+            event.reference == reference
+                && match source {
+                    Source::Push => event.push == Some(called),
+                    Source::History(id) => event.history.as_deref() == Some(id),
+                }
+        }) {
+            return true;
+        }
+        let counterpart = events
+            .iter_mut()
+            .filter(|event| {
+                event.reference == reference
+                    && (event.called - called).abs() <= MATCH_WINDOW
+                    && match source {
+                        Source::Push => event.push.is_none(),
+                        Source::History(_) => event.history.is_none(),
+                    }
+            })
+            .min_by_key(|event| (event.called - called).abs());
+        if let Some(event) = counterpart {
+            match source {
+                Source::Push => event.push = Some(called),
+                Source::History(id) => event.history = Some(id.to_owned()),
+            }
+            eprintln!(
+                "Ufanet Rust matched doorbell push and history; timestamps differ by {} ms",
+                (event.called - called).abs().whole_milliseconds()
+            );
+            return true;
+        }
+        if !signal(&self.agent, self.port, reference) {
+            eprintln!("Ufanet Rust doorbell event was not acknowledged");
+            return false;
+        }
+        let label = match source {
+            Source::Push => "push",
+            Source::History(_) => "history",
+        };
+        eprintln!(
+            "Ufanet Rust delivered a HomeKit doorbell event via {label}; provider event age {} ms",
+            (OffsetDateTime::now_utc() - called).whole_milliseconds()
+        );
+        events.push(Event {
+            reference: reference.to_owned(),
+            called,
+            push: matches!(source, Source::Push).then_some(called),
+            history: match source {
+                Source::Push => None,
+                Source::History(id) => Some(id.to_owned()),
+            },
+        });
+        true
+    }
+
+    pub fn push(&self, reference: &str, timestamp_ms: i64) -> bool {
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000).is_ok_and(
+            |called| self.deliver(reference, called, OffsetDateTime::now_utc(), Source::Push),
+        )
+    }
+
+    fn history(&self, rows: &[Value], now: OffsetDateTime) {
         for row in rows.iter().rev() {
             let (Some(camera), Some(id), Some(called)) = (
                 identifier(&row["camera_number"]),
@@ -30,20 +133,10 @@ impl Calls {
             ) else {
                 continue;
             };
-            let age = now - called;
-            if called < self.started
-                || age < -MAX_FUTURE
-                || age > MAX_AGE
-                || self.seen.contains_key(id)
-            {
-                continue;
-            }
             if let Some(reference) = self.cameras.get(&camera) {
-                self.seen.insert(id.to_owned(), now);
-                events.push(reference.as_str());
+                self.deliver(reference, called, now, Source::History(id));
             }
         }
-        events
     }
 }
 
@@ -64,18 +157,7 @@ fn signal(agent: &ureq::Agent, port: u16, reference: &str) -> bool {
     result.is_ok_and(|body| body["error"].as_bool() == Some(false))
 }
 
-pub fn watch(provider: &Provider, port: u16, cameras: HashMap<String, String>) {
-    let mut calls = Calls {
-        started: OffsetDateTime::now_utc(),
-        seen: HashMap::new(),
-        cameras,
-    };
-    let agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(4)))
-        .build()
-        .new_agent();
+pub fn watch(provider: &Provider, doorbell: &Doorbell) {
     let mut history_unavailable = false;
     let mut initial_poll = true;
     loop {
@@ -95,13 +177,7 @@ pub fn watch(provider: &Provider, port: u16, cameras: HashMap<String, String>) {
             initial_poll = false;
         }
         history_unavailable = false;
-        for reference in calls.fresh(&rows, OffsetDateTime::now_utc()) {
-            if signal(&agent, port, reference) {
-                eprintln!("Ufanet Rust delivered a Homebridge doorbell event");
-            } else {
-                eprintln!("Ufanet Rust doorbell event was not acknowledged");
-            }
-        }
+        doorbell.history(&rows, OffsetDateTime::now_utc());
     }
 }
 
@@ -111,30 +187,65 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn delivers_only_fresh_known_calls_once_in_order() {
-        let date = |s| OffsetDateTime::parse(s, &Rfc3339).unwrap();
-        let mut calls = Calls {
-            started: date("2026-11-30T10:00:00Z"),
-            seen: HashMap::new(),
-            cameras: HashMap::from([
+    fn merges_push_and_history_in_both_orders_without_losing_other_calls() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let now = OffsetDateTime::parse("2026-11-30T10:00:30Z", &Rfc3339).unwrap();
+        let doorbell = Doorbell::new(
+            port,
+            HashMap::from([
                 ("1".into(), "aaaaaaaaaaaa".into()),
                 ("2".into(), "bbbbbbbbbbbb".into()),
             ]),
+            now - time::Duration::seconds(20),
+        );
+        let history = |number, uuid, called_at| json!({"camera_number": number, "uuid": uuid, "called_at": called_at});
+        let push = |age| {
+            doorbell.deliver(
+                "aaaaaaaaaaaa",
+                now - time::Duration::seconds(age),
+                now,
+                Source::Push,
+            )
         };
-        let now = date("2026-11-30T10:00:30Z");
-        let newest =
-            json!({"camera_number": 2, "uuid": "two", "called_at":"2026-11-30T15:00:28.95+05:00"});
-        let oldest =
-            json!({"camera_number": "1", "uuid": "one", "called_at":"2026-11-30T10:00:05Z"});
-        let rows = [
-            json!({"camera_number": 1, "uuid": "future", "called_at":"2026-11-30T10:00:36Z"}),
-            newest,
-            json!({"camera_number": 777, "uuid": "unknown", "called_at":"2026-11-30T10:00:20Z"}),
-            oldest,
-            json!({"camera_number": 2, "uuid": "before-start", "called_at":"2026-11-30T09:59:58Z"}),
-        ];
-        assert_eq!(calls.fresh(&rows, now), ["aaaaaaaaaaaa", "bbbbbbbbbbbb"]);
-        assert!(calls.fresh(&rows, now).is_empty());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for suffix in ["AAAA", "AAAA", "AAAA", "BBBB", "BBBB"] {
+                    let request = server
+                        .recv_timeout(Duration::from_secs(3))
+                        .unwrap()
+                        .unwrap();
+                    assert!(request.url().ends_with(suffix));
+                    request
+                        .respond(tiny_http::Response::from_string("{\"error\":false}"))
+                        .unwrap();
+                }
+                assert!(
+                    server
+                        .recv_timeout(Duration::from_millis(100))
+                        .unwrap()
+                        .is_none()
+                );
+            });
+            let first = history(1, "first", "2026-11-30T15:00:18+05:00");
+            let second = history(1, "second", "2026-11-30T10:00:21Z");
+            let third = history(1, "third", "2026-11-30T10:00:22Z");
+            assert!(push(13));
+            doorbell.history(std::slice::from_ref(&first), now);
+            assert!(push(13));
+            doorbell.history(&[third, second, first], now);
+            assert!(push(9));
+            doorbell.history(
+                &[
+                    history(2, "future", "2026-11-30T10:00:36Z"),
+                    history(77, "unknown", "2026-11-30T10:00:27Z"),
+                    history(2, "before-start", "2026-11-30T10:00:05Z"),
+                    history(2, "fifth", "2026-11-30T10:00:24Z"),
+                    history(2, "fourth", "2026-11-30T10:00:23Z"),
+                ],
+                now,
+            );
+        });
     }
 
     #[test]

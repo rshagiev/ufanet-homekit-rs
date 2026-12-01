@@ -211,6 +211,11 @@ async fn run() -> Result<(), Error> {
         return Ok(());
     }
 
+    let relay = match env::var("UFANET_DOORBELL_RELAY_PORT") {
+        Ok(port) => Some(port.parse::<std::num::NonZeroU16>()?.get()),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let (tx, rx) = mpsc::channel(4);
     let reference = profile.reference.clone();
@@ -219,7 +224,7 @@ async fn run() -> Result<(), Error> {
         "Ufanet microphone {reference} {}",
         socket.local_addr()?.port()
     );
-    microphone::listen(socket, rx, panel, bind).await
+    microphone::listen(socket, rx, panel, bind, &reference, relay).await
 }
 
 #[tokio::main(flavor = "current_thread")]

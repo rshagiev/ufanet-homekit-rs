@@ -5,7 +5,7 @@ use std::{net::Ipv4Addr, process::Stdio, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UdpSocket,
+    net::{TcpStream, UdpSocket},
     process::Command,
     sync::mpsc,
     task::JoinHandle,
@@ -125,6 +125,25 @@ fn has_voice(packet: &[u8]) -> bool {
         .any(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs() > 128)
 }
 
+async fn signal_doorbell(
+    port: u16,
+    reference: String,
+    called: OffsetDateTime,
+) -> Result<(), Error> {
+    let mut relay = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    let timestamp = called.unix_timestamp_nanos().div_euclid(1_000_000);
+    let request = format!(
+        "POST /doorbell-push/{reference}/{timestamp} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    relay.write_all(request.as_bytes()).await?;
+    let mut status = String::new();
+    BufReader::new(relay).read_line(&mut status).await?;
+    if status.split_whitespace().nth(1) != Some("204") {
+        return Err("doorbell relay did not acknowledge push".into());
+    }
+    Ok(())
+}
+
 async fn sip(
     account: Account,
     first: Frame,
@@ -178,6 +197,8 @@ pub async fn listen(
     mut offers: mpsc::Receiver<Vec<u8>>,
     panel: String,
     bind: Ipv4Addr,
+    reference: &str,
+    doorbell_relay: Option<u16>,
 ) -> Result<(), Error> {
     let mut pending = None::<(Account, Instant)>;
     let mut newest = None;
@@ -194,13 +215,23 @@ pub async fn listen(
                     task = None;
                     tx = None;
                 }
-                if task.is_none()
-                    && let Some(call) = offer(&payload, &panel, bind, OffsetDateTime::now_utc())
+                if let Some(call) = offer(&payload, &panel, bind, OffsetDateTime::now_utc())
                     && newest.is_none_or(|seen| call.called > seen)
                 {
                     newest = Some(call.called);
-                    pending = Some((call.account, Instant::now() + call.remaining));
                     println!("Ufanet talkback: fresh SIP offer received");
+                    if let Some(port) = doorbell_relay {
+                        let reference = reference.to_owned();
+                        tokio::spawn(async move {
+                            let sent = timeout(Duration::from_secs(3), signal_doorbell(port, reference, call.called)).await;
+                            if !matches!(sent, Ok(Ok(()))) {
+                                eprintln!("Ufanet push doorbell relay unavailable; waiting for call history");
+                            }
+                        });
+                    }
+                    if task.is_none() {
+                        pending = Some((call.account, Instant::now() + call.remaining));
+                    }
                 }
             }
             received = socket.recv(&mut packet) => {

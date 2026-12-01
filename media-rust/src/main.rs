@@ -20,6 +20,7 @@ struct Relay {
     host: String,
     catalog: Mutex<Option<(Instant, Catalog)>>,
     contract_only: bool,
+    doorbell: Option<calls::Doorbell>,
 }
 
 impl Relay {
@@ -46,6 +47,19 @@ impl Relay {
             .headers()
             .iter()
             .any(|header| header.field.equiv("Host") && header.value.as_str() == self.host);
+        if matching_host
+            && request.method() == &Method::Post
+            && let Some((reference, timestamp)) = push_route(request.url())
+            && self.refs.contains(reference)
+            && let Some(doorbell) = &self.doorbell
+        {
+            let status = if doorbell.push(reference, timestamp) {
+                204
+            } else {
+                503
+            };
+            return request.respond(Response::empty(status));
+        }
         let Some((camera_ref, media)) = route(request.url()) else {
             return request.respond(Response::empty(404));
         };
@@ -83,6 +97,14 @@ impl Relay {
             },
         }
     }
+}
+
+fn push_route(path: &str) -> Option<(&str, i64)> {
+    let (reference, timestamp) = path.strip_prefix("/doorbell-push/")?.split_once('/')?;
+    if !valid_ref(reference) {
+        return None;
+    }
+    Some((reference, timestamp.parse().ok()?))
 }
 
 fn no_store() -> Header {
@@ -193,14 +215,16 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         host: server.server_addr().to_string(),
         catalog: Mutex::new(None),
         contract_only: std::env::var("UFANET_MEDIA_CONTRACT_ONLY").is_ok_and(|value| value == "1"),
+        doorbell: ring.map(|ring| {
+            calls::Doorbell::new(ring.port, ring.cameras, time::OffsetDateTime::now_utc())
+        }),
     };
 
     // The supervisor reads the first line to get the listening URL.
     println!("http://{}", relay.host);
     std::thread::scope(|scope| {
-        if let Some(ring) = ring {
-            let provider = &relay.provider;
-            scope.spawn(move || calls::watch(provider, ring.port, ring.cameras));
+        if let Some(doorbell) = &relay.doorbell {
+            scope.spawn(|| calls::watch(&relay.provider, doorbell));
         }
         for _ in 1..WORKERS {
             scope.spawn(|| serve(&server, &relay));
@@ -246,6 +270,16 @@ fn serve(server: &Server, relay: &Relay) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_route_accepts_a_camera_reference_and_unix_timestamp() {
+        assert_eq!(
+            push_route("/doorbell-push/012345abcdef/1760000000000"),
+            Some(("012345abcdef", 1760000000000))
+        );
+        assert!(push_route("/doorbell-push/012345ABCDEF/1760000000").is_none());
+        assert!(push_route("/doorbell-push/012345abcdef/1760000000/extra").is_none());
+    }
 
     #[test]
     fn accepts_exact_camera_paths() {

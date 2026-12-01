@@ -31,4 +31,6 @@ The check accepts a matching export for a bridge with two lock accessories and a
 
 ## Optional talkback
 
+The supervisor connects the FCM receiver to the media relay on loopback. A fresh SIP push can notify Apple Home as soon as it arrives for the panel in the FCM profile. The call-history poll still runs every ten seconds and serves as a fallback. The relay matches push and history events by panel and call time. Update the supervisor, FCM receiver and media relay together to enable the fast path.
+
 The FCM service reads existing, authorized push registration profiles. It does not enroll new push registrations. Each configured panel needs its own matching profile. The FCM process verifies incoming offers, routes them according to the panel reference and launches the SIP engine when Apple Home sends microphone audio. Test a real call before relying on talkback. Camera video and ingress audio can run without this feature.

@@ -288,9 +288,12 @@ async fn start_receiver(
 async fn microphone(
     bind: Ipv4Addr,
     refs: &BTreeSet<String>,
+    relay_port: u16,
 ) -> Result<(Service, String, u16), Error> {
     let mut command = process(FCM);
-    command.arg("run");
+    command
+        .arg("run")
+        .env("UFANET_DOORBELL_RELAY_PORT", relay_port.to_string());
     start_receiver(command, bind, refs).await
 }
 
@@ -340,7 +343,7 @@ async fn start(
     println!("Rust Ufanet locks ready");
 
     let mic = if use_talkback {
-        let (receiver, reference, port) = microphone(bind, refs).await?;
+        let (receiver, reference, port) = microphone(bind, refs, relay_port).await?;
         services.push(receiver);
         Some((reference, port))
     } else {
