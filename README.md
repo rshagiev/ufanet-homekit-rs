@@ -1,6 +1,6 @@
 # Ufanet HomeKit Bridge in Rust
 
-Read the cameras and intercoms on your own Ufanet Smart Home account. The Rust services relay JPEG snapshots and HLS video, publish existing Apple Home camera and lock accessories, and handle doorbell events. Optional FCM and SIP services carry microphone audio back to a supported entrance panel.
+View cameras and control intercoms from your own Ufanet Smart Home account in Apple Home. The Rust services relay JPEG snapshots and low-delay HTTPS video with audio, publish existing Apple Home camera and lock accessories, and handle doorbell events. Optional FCM and SIP services carry microphone audio back to a supported entrance panel.
 
 Start with the loopback media relay. The HomeKit services are migration tools for compatible Homebridge profiles. Fresh HomeKit pairing and a universal router installer are outside the current release.
 
@@ -36,7 +36,7 @@ curl --fail --output snapshot.jpg \
   "http://127.0.0.1:45400/camera/$ref/snapshot.jpg"
 ```
 
-The same endpoint prefix serves `live.m3u8` via a redirect to the authorized stream. Keep the relay on loopback. For a read-only check of your own lock reference, use `ufanet-media open "$state" INTERCOM_REF --dry-run`. The bridge reports command acknowledgement. It has no physical door-position sensor.
+The same endpoint prefix redirects `live.mp4` to the authorized low-delay stream and `live.m3u8` to HLS. Keep the relay on loopback. For a read-only check of your own lock reference, use `ufanet-media open "$state" INTERCOM_REF --dry-run`. The bridge reports command acknowledgement. It has no physical door-position sensor.
 
 ## Build the other services
 
@@ -48,7 +48,7 @@ The same endpoint prefix serves `live.m3u8` via a redirect to the authorized str
 | SIP talkback | `sh talkback-rust/build.sh native /tmp/ufanet-talkback` |
 | Supervisor | `cargo build --locked --release --manifest-path supervisor-rust/Cargo.toml` |
 
-The camera, lock and SIP scripts verify the pinned crate archives before applying local patches. Use `test` instead of `native OUTPUT` to run their tests. The other crates accept standard Cargo test commands. For camera streaming, supply FFmpeg with H.264 copy, SRTP and AAC-ELD support. For ARM64 musl, install the Rust target and supply the matching C toolchain for crates with native dependencies.
+The camera, lock and SIP scripts verify the pinned crate archives before applying local patches. Use `test` instead of `native OUTPUT` to run their tests. The other crates accept standard Cargo test commands. For camera streaming, supply FFmpeg with HTTPS certificate verification, H.264 copy, SRTP and AAC-ELD support and install a trusted CA bundle. For ARM64 musl, install the Rust target and supply the matching C toolchain for crates with native dependencies.
 
 [Homebridge migration and optional talkback](docs/migration.md)
 

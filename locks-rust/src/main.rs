@@ -25,7 +25,7 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc;
 
@@ -349,14 +349,23 @@ async fn main() -> Result<(), Error> {
                 let reference = reference.clone();
                 let tx = tx.clone();
                 async move {
-                    if new > 1 || (new == 0 && old == 0) {
-                        return Err("lock state update not allowed".into());
-                    }
-                    if new == 0 {
-                        if let Some(reference) = reference {
-                            open_door(&reference).await?;
+                    if new > 1 || new == 0 {
+                        let time = unix_millis();
+                        eprintln!(
+                            "Ufanet lock write aid={aid} at_ms={time} old={old} target={new}"
+                        );
+                        if new > 1 || old == 0 {
+                            eprintln!("Ufanet lock rejected aid={aid} write_at_ms={time}");
+                            return Err("lock state update not allowed".into());
                         }
-                        tx.try_send(())?;
+                        if let Some(reference) = reference {
+                            open_door(aid, time, &reference).await?;
+                        }
+                        tx.try_send(time).inspect_err(|_| {
+                            eprintln!(
+                                "Ufanet lock indication queue failed aid={aid} write_at_ms={time}"
+                            );
+                        })?;
                     }
                     Ok(())
                 }
@@ -364,13 +373,17 @@ async fn main() -> Result<(), Error> {
             }));
         let accessory = server.add_accessory(lock).await?;
         tokio::spawn(async move {
-            while rx.recv().await.is_some() {
+            while let Some(time) = rx.recv().await {
                 if set_state(&accessory, HapType::LockCurrentState, 0)
                     .await
                     .is_err()
                 {
+                    eprintln!(
+                        "Ufanet lock indication failed aid={aid} write_at_ms={time} stage=unlock"
+                    );
                     break;
                 }
+                eprintln!("Ufanet lock indication aid={aid} write_at_ms={time} current=0");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 if set_state(&accessory, HapType::LockCurrentState, 1)
                     .await
@@ -379,8 +392,12 @@ async fn main() -> Result<(), Error> {
                         .await
                         .is_err()
                 {
+                    eprintln!(
+                        "Ufanet lock indication failed aid={aid} write_at_ms={time} stage=reset"
+                    );
                     break;
                 }
+                eprintln!("Ufanet lock indication aid={aid} write_at_ms={time} current=1 target=1");
             }
         });
     }
@@ -408,7 +425,15 @@ async fn main() -> Result<(), Error> {
     Ok(())
 }
 
-async fn open_door(reference: &str) -> Result<(), Error> {
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+async fn open_door(aid: u64, write_at: u128, reference: &str) -> Result<(), Error> {
+    let started = Instant::now();
     let mut command = tokio::process::Command::new("/ufanet/ufanet-media");
     let status = tokio::time::timeout(
         Duration::from_secs(20),
@@ -419,8 +444,18 @@ async fn open_door(reference: &str) -> Result<(), Error> {
             .kill_on_drop(true)
             .status(),
     )
-    .await??;
-    if !status.success() {
+    .await;
+    let outcome = match &status {
+        Ok(Ok(status)) if status.success() => "acknowledged",
+        Ok(Ok(_)) => "provider_exit_failed",
+        Ok(Err(_)) => "provider_process_error",
+        Err(_) => "timeout",
+    };
+    let elapsed = started.elapsed().as_millis();
+    eprintln!(
+        "Ufanet lock provider aid={aid} write_at_ms={write_at} elapsed_ms={elapsed} outcome={outcome}"
+    );
+    if !status??.success() {
         return Err("Ufanet did not acknowledge the lock command".into());
     }
     Ok(())

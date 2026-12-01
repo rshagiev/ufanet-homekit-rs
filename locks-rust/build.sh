@@ -28,12 +28,14 @@ if [ "${actual%% *}" != "$expected" ]; then
 fi
 tar -xf "$archive" -C "$work"
 patch -s -d "$work/$hap_release" -p1 < "$source_dir/hap-compat.patch"
+binary=${HAP_BUILD_BINARY:-ufanet-locks}
 if [ -n "${HAP_BUILD_PATCH:-}" ]; then
     patch -s -d "$work/$hap_release" -p1 < "$HAP_BUILD_PATCH"
+elif [ "$binary" = ufanet-locks ]; then
+    patch -s -d "$work/$hap_release" -p1 < "$source_dir/hap-timed-write.patch"
 fi
 patch_config="patch.crates-io.hap.path='$work/$hap_release'"
 manifest=${HAP_BUILD_MANIFEST:-$source_dir/Cargo.toml}
-binary=${HAP_BUILD_BINARY:-ufanet-locks}
 
 case "$mode" in
     lock) "$cargo_tool" --config "$patch_config" generate-lockfile --manifest-path "$manifest" ;;

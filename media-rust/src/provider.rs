@@ -84,6 +84,7 @@ pub struct Catalog {
 pub enum Media {
     Snapshot,
     Live,
+    LiveMp4,
 }
 
 enum JsonMethod {
@@ -227,6 +228,11 @@ fn camera_source(rows: &[Value], id: &str, media: Media) -> Result<Option<String
         Media::Live => {
             query.append_pair("tracks", "v1a1");
             ("domain", format!("/{number}/index.m3u8"))
+        }
+        Media::LiveMp4 => {
+            query.append_pair("tracks", "a1v1");
+            query.append_pair("realtime", "true");
+            ("domain", format!("/{number}/mse_ld"))
         }
     };
     let host = provider_host(&camera["servers"][host_field])
@@ -687,6 +693,10 @@ mod tests {
         assert_eq!(
             catalog.source(&camera_ref, Media::Live).unwrap(),
             "https://cams.ufanet.ru/7/index.m3u8?token=primary&tracks=v1a1"
+        );
+        assert_eq!(
+            catalog.source(&camera_ref, Media::LiveMp4).unwrap(),
+            "https://cams.ufanet.ru/7/mse_ld?token=primary&tracks=a1v1&realtime=true"
         );
         assert_eq!(
             catalog.source(&camera_ref, Media::Snapshot).unwrap(),

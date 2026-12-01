@@ -62,7 +62,7 @@ impl Relay {
         };
 
         match media {
-            Media::Live => {
+            Media::Live | Media::LiveMp4 => {
                 let location = Header::from_bytes("Location", url).expect("encoded camera URL");
                 request.respond(
                     Response::empty(302)
@@ -104,6 +104,7 @@ fn route(path: &str) -> Option<(&str, Media)> {
     match path {
         "snapshot.jpg" => Some((camera_ref, Media::Snapshot)),
         "live.m3u8" => Some((camera_ref, Media::Live)),
+        "live.mp4" => Some((camera_ref, Media::LiveMp4)),
         _ => None,
     }
 }

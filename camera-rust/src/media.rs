@@ -1,5 +1,5 @@
 use crate::protocol::{Audio, Command, Endpoints, Selection, Setup, SrtpKeys};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 const SUITE: &str = "AES_CM_128_HMAC_SHA1_80";
 
@@ -34,10 +34,10 @@ impl CameraSource {
         )
     }
 
-    fn live_url(&self) -> String {
+    fn live_url(&self, file: &str) -> String {
         format!(
-            "http://127.0.0.1:{}/camera/{}/live.m3u8",
-            self.relay, self.reference
+            "http://127.0.0.1:{}/camera/{}/{file}",
+            self.relay, self.reference,
         )
     }
 
@@ -46,6 +46,9 @@ impl CameraSource {
         setup: &Setup,
         endpoints: &Endpoints,
         selection: &Selection,
+        video_input: SocketAddr,
+        audio_input: SocketAddr,
+        decoder_input: u16,
     ) -> Result<StreamMedia, &'static str> {
         if setup.session != selection.session {
             return Err("selected stream does not match the prepared session");
@@ -62,6 +65,10 @@ impl CameraSource {
         if audio.sample_rate != 16000 {
             return Err("Ufanet advertises 16 kHz AAC-ELD");
         }
+        let frame_samples = if audio.packet_time == 30 { 480 } else { 512 };
+        let audio_filter = format!(
+            "aresample=16000:async=1,highpass=f=145:poles=2,asetnsamples=n={frame_samples}:p=0,arealtime"
+        );
 
         let mut outbound = args(&[
             "-hide_banner",
@@ -71,23 +78,39 @@ impl CameraSource {
             "-threads",
             "1",
         ]);
+        let mut hls = outbound.clone();
         if self.microphone.is_some() {
-            outbound.extend(args(&["-live_start_index", "-1"]));
+            hls.extend(args(&["-live_start_index", "-1"]));
         }
-        outbound.extend(args(&[
+        // The HLS server publishes complete segments. Pace their RTP output in real time.
+        hls.extend(args(&[
+            "-re",
             "-analyzeduration",
             "2500000",
             "-probesize",
             "2000000",
             "-i",
         ]));
-        outbound.push(self.live_url());
+        hls.push(self.live_url("live.m3u8"));
+        outbound.extend(args(&[
+            "-rw_timeout",
+            "4000000",
+            "-tls_verify",
+            "1",
+            "-analyzeduration",
+            "500000",
+            "-probesize",
+            "200000",
+            "-i",
+        ]));
+        outbound.push(self.live_url("live.mp4"));
+        let output_start = outbound.len();
 
         outbound.extend(args(&[
             "-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "copy",
         ]));
         outbound.extend(rtp_output(
-            setup.video,
+            video_input,
             &setup.video_keys,
             *video_payload_type,
             endpoints.video_ssrc,
@@ -99,10 +122,15 @@ impl CameraSource {
             "-vn",
             "-sn",
             "-dn",
+            // Pace PCM blocks on the same clock as the encoded AAC-ELD frames.
+            "-af",
+            &audio_filter,
             "-c:a",
             "libfdk_aac",
             "-profile:a",
             "aac_eld",
+            "-frame_length",
+            &frame_samples.to_string(),
             "-flags",
             "+global_header",
             "-ar",
@@ -113,13 +141,14 @@ impl CameraSource {
         ]));
         outbound.push(format!("{}k", audio.bit_rate));
         outbound.extend(rtp_output(
-            setup.audio,
+            audio_input,
             &setup.audio_keys,
             audio.payload_type,
             endpoints.audio_ssrc,
             188,
         ));
         outbound.extend(args(&["-progress", "pipe:1"]));
+        hls.extend_from_slice(&outbound[output_start..]);
 
         let rtcp_idle_seconds = if self.microphone.is_some() {
             (video.rtcp_interval * 5.0).max(25.0)
@@ -128,9 +157,10 @@ impl CameraSource {
         };
         let microphone = self
             .microphone
-            .map(|port| return_audio(setup, endpoints, audio, port));
+            .map(|port| return_audio(setup, audio, decoder_input, port));
         Ok(StreamMedia {
             outbound,
+            hls,
             microphone,
             rtcp_idle_seconds,
         })
@@ -139,6 +169,7 @@ impl CameraSource {
 
 pub struct StreamMedia {
     pub outbound: Vec<String>,
+    pub hls: Vec<String>,
     pub microphone: Option<ReturnAudio>,
     pub rtcp_idle_seconds: f32,
 }
@@ -178,7 +209,7 @@ fn rtp_output(
     output
 }
 
-fn return_audio(setup: &Setup, endpoints: &Endpoints, audio: &Audio, port: u16) -> ReturnAudio {
+fn return_audio(setup: &Setup, audio: &Audio, decoder_input: u16, port: u16) -> ReturnAudio {
     let target = format!("udp://127.0.0.1:{port}?pkt_size=320");
     let args = args(&[
         "-hide_banner",
@@ -215,28 +246,25 @@ fn return_audio(setup: &Setup, endpoints: &Endpoints, audio: &Audio, port: u16) 
         "1",
         &target,
     ]);
-    let family = if setup.audio.is_ipv6() { "IP6" } else { "IP4" };
-    let remote = setup.audio.ip();
+    let remote = Ipv4Addr::LOCALHOST;
     let payload = audio.payload_type;
     let key = setup.audio_keys.encoded();
-    let media_port = endpoints.audio_port;
     let sdp = format!(
         concat!(
             "v=0\r\n",
-            "o=- 0 0 IN {family} {remote}\r\n",
+            "o=- 0 0 IN IP4 {remote}\r\n",
             "s=Talk\r\n",
-            "c=IN {family} {remote}\r\n",
+            "c=IN IP4 {remote}\r\n",
             "t=0 0\r\n",
-            "m=audio {media_port} RTP/AVP {payload}\r\n",
+            "m=audio {decoder_input} RTP/AVP {payload}\r\n",
             "b=AS:24\r\n",
             "a=rtpmap:{payload} MPEG4-GENERIC/16000/1\r\n",
             "a=rtcp-mux\r\n",
             "a=fmtp:{payload} profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=F8F0212C00BC00\r\n",
             "a=crypto:1 {suite} inline:{key}\r\n",
         ),
-        family = family,
         remote = remote,
-        media_port = media_port,
+        decoder_input = decoder_input,
         payload = payload,
         suite = SUITE,
         key = key

@@ -16,6 +16,8 @@ ufanet-camera serve /path/to/camera-layout.json /path/to/persist \
 
 Replace the example IPv4 address with the bridge's private LAN address. The relay must use the matching `45400` loopback port. To pass call-history events, start it with `UFANET_RUST_RING` set to JSON containing a `port` matching the camera's bell port and a `cameras` map from provider camera numbers to camera references. Use the values from `ufanet-media camera-map`. The two HAP services use DNS-SD. Check a fresh camera frame in Apple Home after the change.
 
+Update the camera bridge and media relay together. The camera bridge first tries the continuous HTTPS MP4 feed. If the process fails or produces no media within six seconds, it tries HLS once before sending the first SRTP media packet. The log shows `FFmpeg started: live MP4` or `HLS fallback`. Compare the timestamp in a moving camera frame with a clock when judging delay. Time to the first packet measures startup, while old frames can arrive in a healthy session. When checking lock feedback in Apple Home, compare the panel beep and the command acknowledgement separately.
+
 ## Locks and process supervision
 
 Export the lock layout from your own Homebridge package and state.

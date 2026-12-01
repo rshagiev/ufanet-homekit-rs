@@ -412,10 +412,26 @@ mod tests {
             audio_ssrc: 14,
         };
         let camera = crate::media::CameraSource::new(63321, "012345abcdef", Some(55500)).unwrap();
-        let media = camera.ffmpeg(&setup, &endpoints, &selection).unwrap();
+        let video = "127.0.0.1:56000".parse().unwrap();
+        let audio = "127.0.0.1:56001".parse().unwrap();
+        let media = camera
+            .ffmpeg(&setup, &endpoints, &selection, video, audio, 56002)
+            .unwrap();
         assert_eq!(
             camera.jpeg_url(),
             "http://127.0.0.1:63321/camera/012345abcdef/snapshot.jpg"
+        );
+        assert!(
+            media
+                .hls
+                .iter()
+                .take_while(|arg| *arg != "-i")
+                .any(|arg| arg == "-re")
+        );
+        assert!(
+            media.outbound.windows(2).any(|args| {
+                args == ["-i", "http://127.0.0.1:63321/camera/012345abcdef/live.mp4"]
+            })
         );
         assert!(
             media
@@ -423,6 +439,12 @@ mod tests {
                 .windows(2)
                 .any(|args| args == ["-c:v", "copy"])
         );
+        assert!(media.outbound.windows(2).any(|args| {
+            args == [
+                "-af",
+                "aresample=16000:async=1,highpass=f=145:poles=2,asetnsamples=n=512:p=0,arealtime",
+            ]
+        }));
         assert!(
             media
                 .outbound
@@ -433,14 +455,14 @@ mod tests {
             media
                 .outbound
                 .iter()
-                .any(|arg| arg == "srtp://192.168.1.42:50432?rtcpport=50432&pkt_size=1240")
+                .any(|arg| arg == "srtp://127.0.0.1:56000?rtcpport=56000&pkt_size=1240")
         );
         let microphone = media.microphone.unwrap();
         assert_eq!(
             microphone.args.last().unwrap(),
             "udp://127.0.0.1:55500?pkt_size=320"
         );
-        assert!(microphone.sdp.contains("m=audio 55001 RTP/AVP 110\r\n"));
+        assert!(microphone.sdp.contains("m=audio 56002 RTP/AVP 110\r\n"));
         assert!(
             microphone
                 .sdp
@@ -448,12 +470,36 @@ mod tests {
         );
         assert_eq!(media.rtcp_idle_seconds, 25.0);
         let other = crate::media::CameraSource::new(63321, "fedcba987654", None).unwrap();
+        let other_media = other
+            .ffmpeg(&setup, &endpoints, &selection, video, audio, 56002)
+            .unwrap();
+        assert!(other_media.microphone.is_none());
         assert!(
-            other
-                .ffmpeg(&setup, &endpoints, &selection)
-                .unwrap()
-                .microphone
-                .is_none()
+            other_media
+                .hls
+                .iter()
+                .take_while(|arg| *arg != "-i")
+                .any(|arg| arg == "-re")
+        );
+        let mut thirty_ms = Selection::parse(START, false).unwrap();
+        let Command::Start { audio: config, .. } = &mut thirty_ms.command else {
+            panic!("expected start fixture");
+        };
+        config.packet_time = 30;
+        let media = camera
+            .ffmpeg(&setup, &endpoints, &thirty_ms, video, audio, 56002)
+            .unwrap();
+        assert!(
+            media
+                .outbound
+                .windows(2)
+                .any(|args| args == ["-frame_length", "480"])
+        );
+        assert!(
+            media
+                .outbound
+                .iter()
+                .any(|arg| arg.contains("asetnsamples=n=480:"))
         );
     }
 }

@@ -181,7 +181,10 @@ async fn bind(
                             stream
                                 .prepare(value.as_str().ok_or_else(tlv_error)?)
                                 .await
-                                .map_err(|_| -> Error { tlv_error().into() })
+                                .map_err(|error| -> Error {
+                                    eprintln!("Ufanet camera Setup Endpoints rejected: {error}");
+                                    tlv_error().into()
+                                })
                         }
                         .boxed()
                     }));
@@ -199,7 +202,10 @@ async fn bind(
                             stream
                                 .select(value.as_str().ok_or_else(tlv_error)?)
                                 .await
-                                .map_err(|_| -> Error { tlv_error().into() })
+                                .map_err(|error| -> Error {
+                                    eprintln!("Ufanet camera Selected Stream rejected: {error}");
+                                    tlv_error().into()
+                                })
                         }
                         .boxed()
                     }));

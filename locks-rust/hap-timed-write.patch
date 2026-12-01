@@ -1,0 +1,200 @@
+--- a/src/transport/http/server.rs
++++ b/src/transport/http/server.rs
+@@ -3,13 +3,16 @@
+     future::{self, BoxFuture, Future, FutureExt, TryFutureExt},
+     lock::Mutex,
+ };
+-use hyper::{server::conn::Http, service::Service, Body, Method, Request, Response, StatusCode};
++use hyper::{body::HttpBody, server::conn::Http, service::Service, Body, Method, Request, Response, StatusCode};
++use serde::Deserialize;
++use serde_json::{json, Value};
+ use log::{debug, error, info};
+ use std::{
+     net::SocketAddr,
+     pin::Pin,
+     sync::Arc,
+     task::{Context, Poll},
++    time::{Duration, Instant},
+ };
+ use tokio::net::TcpListener;
+
+@@ -19,6 +22,7 @@
+     transport::{
+         http::{
+             event_response,
++            json_response,
+             handler::{
+                 accessories::Accessories,
+                 characteristics::{GetCharacteristics, UpdateCharacteristics},
+@@ -32,6 +36,7 @@
+             },
+             status_response,
+             EventObject,
++            Status,
+         },
+         tcp::{EncryptedStream, Session, StreamWrapper},
+     },
+@@ -49,8 +54,75 @@
+     pub identify: Arc<Mutex<Box<dyn HandlerExt + Send + Sync>>>,
+ }
+
++const MAX_WRITE_BODY: usize = 64 * 1024;
++const MAX_TIMED_WRITE_TTL_MS: u64 = 0x7fff_ffff;
++
++#[derive(Deserialize)]
++struct PrepareWrite {
++    pid: u64,
++    ttl: u64,
++}
++
++#[derive(Default)]
++struct TimedWrite {
++    pending: Option<(u64, Instant)>,
++}
++
++impl TimedWrite {
++    fn prepare(&mut self, data: &[u8]) -> bool {
++        let Ok(request) = serde_json::from_slice::<PrepareWrite>(data) else {
++            return false;
++        };
++        if request.pid == 0 || request.ttl == 0 || request.ttl > MAX_TIMED_WRITE_TTL_MS {
++            return false;
++        }
++        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(request.ttl)) else {
++            return false;
++        };
++        self.pending = Some((request.pid, deadline));
++        true
++    }
++
++    fn consume(&mut self, pid: Option<u64>) -> bool {
++        let Some((expected, deadline)) = self.pending else {
++            return false;
++        };
++        if Instant::now() >= deadline {
++            self.pending = None;
++            return false;
++        }
++        if pid != Some(expected) {
++            return false;
++        }
++        self.pending = None;
++        true
++    }
++}
++
++async fn bounded_write_body(mut body: Body) -> std::result::Result<Vec<u8>, StatusCode> {
++    let mut buffer = Vec::new();
++    while let Some(chunk) = body.data().await {
++        let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
++        if chunk.len() > MAX_WRITE_BODY - buffer.len() {
++            return Err(StatusCode::PAYLOAD_TOO_LARGE);
++        }
++        buffer.extend_from_slice(&chunk);
++    }
++    Ok(buffer)
++}
++
++fn write_status(route: &str, status: StatusCode, body: Value) -> Result<Response<Body>> {
++    eprintln!("Ufanet lock HAP PUT {route} status={}", status.as_u16());
++    json_response(serde_json::to_vec(&body)?, status)
++}
++
++fn invalid_write(route: &str, status: StatusCode) -> Result<Response<Body>> {
++    write_status(route, status, json!({"status": Status::InvalidValueInRequest as i32}))
++}
++
+ struct Api {
+     controller_id: pointer::ControllerId,
++    timed_write: Arc<Mutex<TimedWrite>>,
+     event_subscriptions: pointer::EventSubscriptions,
+     config: pointer::Config,
+     storage: pointer::Storage,
+@@ -71,6 +143,7 @@
+     ) -> Self {
+         Api {
+             controller_id,
++            timed_write: Arc::default(),
+             event_subscriptions,
+             config,
+             storage,
+@@ -103,7 +176,9 @@
+         let method = parts.method;
+         let uri = parts.uri;
+
+-        let protected = matches!(uri.path(), "/accessories" | "/characteristics" | "/pairings");
++        let protected = matches!(uri.path(), "/accessories" | "/characteristics" | "/pairings" | "/prepare");
++        let is_prepare = method == Method::PUT && uri.path() == "/prepare";
++        let is_write = method == Method::PUT && uri.path() == "/characteristics";
+         let mut handler: Option<Arc<Mutex<Box<dyn HandlerExt + Send + Sync>>>> = match (method, uri.path()) {
+             (Method::POST, "/pair-setup") => None,
+             (Method::POST, "/pair-verify") => Some(self.handlers.pair_verify.clone()),
+@@ -116,6 +191,7 @@
+         };
+
+         let controller_id = self.controller_id.clone();
++        let timed_write = self.timed_write.clone();
+         let event_subscriptions = self.event_subscriptions.clone();
+         let config = self.config.clone();
+         let storage = self.storage.clone();
+@@ -126,7 +202,44 @@
+             if protected && controller_id.read().map_or(true, |id| id.is_none()) {
+                 return status_response(StatusCode::UNAUTHORIZED);
+             }
+-            match handler.take() {
++            let body = if is_prepare || is_write {
++                let route = if is_prepare { "/prepare" } else { "/characteristics" };
++                let bytes = match bounded_write_body(body).await {
++                    Ok(bytes) => bytes,
++                    Err(status) => return invalid_write(route, status),
++                };
++                if is_prepare {
++                    if timed_write.lock().await.prepare(&bytes) {
++                        return write_status(route, StatusCode::OK, json!({"status": Status::Success as i32}));
++                    }
++                    return invalid_write(route, StatusCode::BAD_REQUEST);
++                }
++                let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
++                    return invalid_write(route, StatusCode::BAD_REQUEST);
++                };
++                let Some(characteristics) = document.get("characteristics").and_then(Value::as_array) else {
++                    return invalid_write(route, StatusCode::BAD_REQUEST);
++                };
++                if let Some(pid) = document.get("pid") {
++                    if !timed_write.lock().await.consume(pid.as_u64()) {
++                        let rejected: Option<Vec<_>> = characteristics.iter().map(|characteristic| {
++                            Some(json!({
++                                "aid": characteristic.get("aid")?.as_u64()?,
++                                "iid": characteristic.get("iid")?.as_u64()?,
++                                "status": Status::InvalidValueInRequest as i32,
++                            }))
++                        }).collect();
++                        if let Some(rejected) = rejected {
++                            return write_status(route, StatusCode::MULTI_STATUS, json!({"characteristics": rejected}));
++                        }
++                        return invalid_write(route, StatusCode::BAD_REQUEST);
++                    }
++                }
++                Body::from(bytes)
++            } else {
++                body
++            };
++            let result = match handler.take() {
+                 Some(handler) =>
+                     handler
+                         .lock()
+@@ -143,6 +256,14 @@
+                         )
+                         .await,
+                 None => future::ready(status_response(StatusCode::NOT_FOUND)).await,
++            };
++            if is_write {
++                if let Ok(response) = &result {
++                    eprintln!("Ufanet lock HAP PUT /characteristics status={}", response.status().as_u16());
++                } else {
++                    eprintln!("Ufanet lock HAP PUT /characteristics handler_error");
++                }
+             }
++            result
+         }
+         .boxed();
